@@ -3,13 +3,14 @@ import jwt from "jsonwebtoken";
 import TouristUser from "../models/TouristUser.js";
 import TouristRegistration from "../models/TouristRegistration.js";
 import generateTouristId from "../utils/generateTouristId.js";
+import { createOrRefreshBooking } from "./bookingController.js";
 
 const isIndian = (n = "") =>
   ["india", "indian"].includes(n.trim().toLowerCase());
 
 function signToken(user) {
   return jwt.sign(
-    { id: user._id, code: user.touristId },
+    { id: user._id, code: user.touristId, role: "tourist" },
     process.env.JWT_SECRET || "dev-secret",
     { expiresIn: process.env.JWT_EXPIRES || "7d" },
   );
@@ -21,6 +22,7 @@ function publicUser(u) {
     id: u._id,
     touristId: u.touristId,
     fullName: u.fullName,
+    email: u.email,
     age: u.age,
     gender: u.gender,
     country: u.country,
@@ -34,12 +36,12 @@ function publicUser(u) {
 // POST /api/tourists/signup  — phase 1 (basic details + password)
 export async function signup(req, res, next) {
   try {
-    const { fullName, age, gender, country, state, city, address, password } =
+    const { fullName, email, age, gender, country, state, city, address, password } =
       req.body;
 
-    if (!fullName || !country || !password) {
+    if (!fullName || !email || !country || !password) {
       return res.status(400).json({
-        message: "fullName, country and password are required.",
+        message: "fullName, email, country and password are required.",
       });
     }
     if (String(password).length < 6) {
@@ -48,12 +50,21 @@ export async function signup(req, res, next) {
         .json({ message: "Password must be at least 6 characters." });
     }
 
+    const normEmail = String(email).toLowerCase().trim();
+    const exists = await TouristUser.findOne({ email: normEmail });
+    if (exists) {
+      return res
+        .status(409)
+        .json({ message: "An account with this email already exists." });
+    }
+
     const passwordHash = await bcrypt.hash(String(password), 10);
     const touristId = await generateTouristId();
 
     const user = await TouristUser.create({
       touristId,
       fullName,
+      email: normEmail,
       age,
       gender,
       country,
@@ -74,24 +85,29 @@ export async function signup(req, res, next) {
   }
 }
 
-// POST /api/tourists/login  — login with the 13-digit ID + password
+// POST /api/tourists/login  — login with EMAIL or the 13-digit ID + password
 export async function login(req, res, next) {
   try {
-    const { touristId, password } = req.body;
-    if (!touristId || !password) {
+    const { loginId, touristId, email, password } = req.body;
+    const identifier = (loginId || touristId || email || "").trim();
+    if (!identifier || !password) {
       return res
         .status(400)
-        .json({ message: "touristId and password are required." });
+        .json({ message: "Email or Tourist ID and password are required." });
     }
-    const user = await TouristUser.findOne({ touristId }).select(
-      "+passwordHash",
-    );
+    // If it looks like an email, match on email; otherwise on the ID.
+    const query = identifier.includes("@")
+      ? { email: identifier.toLowerCase() }
+      : { touristId: identifier };
+    const user = await TouristUser.findOne(query).select("+passwordHash");
     if (!user) {
-      return res.status(401).json({ message: "Invalid ID or password." });
+      return res
+        .status(401)
+        .json({ message: "Invalid email/ID or password." });
     }
     const ok = await bcrypt.compare(String(password), user.passwordHash);
     if (!ok) {
-      return res.status(401).json({ message: "Invalid ID or password." });
+      return res.status(401).json({ message: "Invalid email/ID or password." });
     }
     return res.json({
       message: "Logged in.",
@@ -182,10 +198,19 @@ export async function completeRegistration(req, res, next) {
     user.registrationCompleted = true;
     await user.save();
 
+    // Broadcast this trip to matching guides (Uber-style open pool).
+    let booking = null;
+    try {
+      booking = await createOrRefreshBooking(user, registration);
+    } catch (e) {
+      console.error("Booking broadcast failed:", e.message);
+    }
+
     return res.status(201).json({
-      message: "Registration completed.",
+      message: "Registration completed. Finding a guide for your trip.",
       touristId: user.touristId,
       data: registration,
+      bookingId: booking?._id || null,
     });
   } catch (err) {
     next(err);

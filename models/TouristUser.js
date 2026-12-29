@@ -13,6 +13,15 @@ const touristUserSchema = new mongoose.Schema(
 
     // ---- Basic signup details ----
     fullName: { type: String, required: true, trim: true },
+    // Email is used as an alternative login (besides the 13-digit ID).
+    // sparse so older accounts without an email don't clash on the index.
+    email: {
+      type: String,
+      lowercase: true,
+      trim: true,
+      unique: true,
+      sparse: true,
+    },
     age: { type: Number, min: 0 },
     gender: {
       type: String,
